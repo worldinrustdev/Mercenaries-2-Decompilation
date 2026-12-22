@@ -94,7 +94,7 @@ Every module records where its behavior came from:
 | **From footage** | Observed in recordings of the original |
 | **Invented** | Chosen on purpose where evidence doesn't yet establish the behavior, and listed as such |
 
-Invented behavior is removed as soon as the code can establish the real thing. The
+Invented behavior is replaced as soon as the real behavior can be established. The
 evidence levels and how each step is proven are explained in
 [docs/fidelity/README.md](docs/fidelity/README.md).
 
