@@ -1833,6 +1833,40 @@ impl VehicleSpec {
             && self.node_rolls.get(node).copied().unwrap_or(true)
     }
 
+    /// The nodes that steer with its front wheels: the wheels, and a bike's
+    /// fork and handlebars. None on tracks.
+    pub fn steered_nodes(&self) -> Vec<usize> {
+        let steers = |w: usize| !self.tracked && self.wheels.get(w).is_some_and(|w| w.steers);
+        (self.node_wheel.iter().enumerate())
+            .filter(|(_, w)| w.is_some_and(steers))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Each wheel's steering and spin (`Physics::vehicle_wheels`, in
+    /// [`ground_wheels`](Self::ground_wheels)' order) in the order of the
+    /// [`wheels`](Self::wheels) it is drawn with. A bike whose springs are at
+    /// its template's own nodes has them in its records' order, so its front
+    /// wheel and fork could be given the back wheel's: each takes the
+    /// nearest on its own axle. Any other vehicle's are as they come.
+    pub fn drawn_wheels(&self, wheels: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        let Some(springs) = self.spring_wheels.as_deref().filter(|_| self.is_bike()) else {
+            return wheels.to_vec();
+        };
+        (self.wheels.iter())
+            .map(|w| {
+                (springs.iter().zip(wheels))
+                    .min_by(|(a, _), (b, _)| {
+                        let far = |s: &WheelSpec| s.centre.distance_squared(w.centre);
+                        (a.steers != w.steers)
+                            .cmp(&(b.steers != w.steers))
+                            .then(far(a).total_cmp(&far(b)))
+                    })
+                    .map_or((0.0, 0.0), |(_, &turn)| turn)
+            })
+            .collect()
+    }
+
     /// Whether it rides on two wheels in line (a motorbike): it is held
     /// upright and leans into its turns.
     pub fn is_bike(&self) -> bool {
@@ -2968,6 +3002,31 @@ mod tests {
         s.node_wheel[2] = Some(2);
         let posed = s.posed_nodes(&wheels, 0.0, 0.0, 0.0);
         assert!(posed[2].abs_diff_eq(s.rest[2], 1e-5));
+    }
+
+    /// A bike whose template's records put its springs off its drawn wheels,
+    /// the back one first: its front wheel still gets the front's steering.
+    /// In the drawn wheels' own order, or on a car, nothing changes.
+    #[test]
+    fn a_bikes_front_wheel_is_drawn_with_the_front_springs_steering() {
+        let mut s = spec();
+        let wheel = |z: f32, steers: bool| WheelSpec {
+            centre: Vec3::new(0.0, 0.3, z),
+            radius: 0.3,
+            width: 0.15,
+            steers,
+        };
+        let (front, back) = ((0.4, 1.0), (0.0, 2.0));
+        s.wheels = vec![wheel(0.7, true), wheel(-0.75, false)];
+        assert_eq!(s.drawn_wheels(&[front, back]), [front, back]);
+        s.spring_wheels = Some(vec![wheel(-0.65, false), wheel(0.6, true)].into());
+        assert_eq!(s.drawn_wheels(&[back, front]), [front, back]);
+        s.spring_wheels = Some(vec![wheel(0.6, true), wheel(-0.65, false)].into());
+        assert_eq!(s.drawn_wheels(&[front, back]), [front, back]);
+        assert_eq!(s.steered_nodes(), [1]);
+        let mut car = spec();
+        car.spring_wheels = Some(vec![wheel(-0.65, false), wheel(0.6, true)].into());
+        assert_eq!(car.drawn_wheels(&[back, front]), [back, front]);
     }
 
     #[test]
