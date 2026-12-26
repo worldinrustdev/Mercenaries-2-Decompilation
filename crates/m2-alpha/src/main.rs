@@ -99,6 +99,7 @@ mod held;
 mod held_watch;
 mod hero;
 mod hijack;
+mod hijack_camera;
 mod homing;
 mod input;
 mod jobs;
@@ -2679,6 +2680,13 @@ fn build_scene(
 /// reaches the longest).
 const AUTOPLAY_RETRIES: u32 = 8;
 
+/// The most tries at one contract that may end in her death, the first
+/// included: at the third the play ends there (the owner's rule for the
+/// nightly, 2026-12-26; a tooling limit, not the game's). Cancels by the
+/// scripts (a race's timer) don't count: only [`AUTOPLAY_RETRIES`] holds
+/// those. The play's time limit (`--mission-seconds`) ends it sooner.
+const AUTOPLAY_DEATH_TRIES: u32 = 3;
+
 /// How soon after her Retry the failed contract must be on again to count
 /// as the retry's doing (the nightly's `retry-failed` rule), seconds.
 const RETRY_BACK_SECONDS: f32 = 30.0;
@@ -2691,8 +2699,36 @@ const RETRY_HOLD_SECONDS: f32 = 120.0;
 /// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
 /// [`mission::MissionLink::fanfare_allows_retry`]: not a wager's) and she
 /// has retried fewer than [`AUTOPLAY_RETRIES`] times; otherwise Continue.
-fn retry_or_continue(kept: bool, allowed: bool, retries: u32) -> bool {
-    kept && allowed && retries < AUTOPLAY_RETRIES
+/// `deaths`: where her death cancelled it, the tries at this contract her
+/// deaths have ended, this one among them; at [`AUTOPLAY_DEATH_TRIES`] she
+/// has had them all.
+fn retry_or_continue(kept: bool, allowed: bool, retries: u32, deaths: Option<u32>) -> bool {
+    kept && allowed && retries < AUTOPLAY_RETRIES && !out_of_tries(deaths)
+}
+
+/// Whether her deaths have used up her tries at the contract (`deaths` as
+/// for [`retry_or_continue`]).
+fn out_of_tries(deaths: Option<u32>) -> bool {
+    deaths.is_some_and(|n| n >= AUTOPLAY_DEATH_TRIES)
+}
+
+/// The tries her deaths have ended, counted for one contract at a time.
+#[derive(Default)]
+struct DeathTries {
+    contract: Option<String>,
+    ended: u32,
+}
+
+impl DeathTries {
+    /// Her death ended a try at `contract`: how many have at it by now.
+    fn end_one(&mut self, contract: Option<&str>) -> u32 {
+        if self.contract.as_deref() != contract {
+            self.contract = contract.map(str::to_owned);
+            self.ended = 0;
+        }
+        self.ended += 1;
+        self.ended
+    }
 }
 
 /// Free roam: the island's vehicles, people and state layers are those
@@ -3597,6 +3633,11 @@ fn render_around(
         Some(hud) => backend.end_frame_with(&mut |t| hud.paint(t)),
         None => backend.end_frame(),
     })?;
+    // Within `present`: the frame waiting on the last one's submit, and on
+    // the window's next picture (the GPU behind, or vsync).
+    let waits = backend.take_waits();
+    spans::add("present: submit wait", waits.submit);
+    spans::add("present: window wait", waits.window);
     Ok(())
 }
 
@@ -5088,6 +5129,7 @@ fn run_bench(
             let gpu = backend.take_gpu_times().unwrap_or_default();
             gpu_all.frames += gpu.frames;
             gpu_all.cpu_frames += gpu.cpu_frames;
+            gpu_all.keep_slowest(gpu.slowest);
             for (a, b) in gpu_all.stages.iter_mut().zip(gpu.stages) {
                 *a += b;
             }
@@ -6573,6 +6615,10 @@ fn mission_for_screenshot(
     let (mut cancels_seen, mut continue_due): (u32, Option<u32>) = (0, None);
     // The fail fanfares she has answered with Retry.
     let mut retries = 0u32;
+    // Cancels her deaths made so far, the tries they ended at the contract
+    // she is on, and that count where the cancel to answer is one of them.
+    let (mut death_cancels, mut death_tries) = (0u32, DeathTries::default());
+    let mut cancel_deaths: Option<u32> = None;
     // Timed fanfares waiting, by HUD call, and the tick each was first seen.
     let mut timed_seen: std::collections::HashMap<u64, u32> = Default::default();
     let mut late_hud: Option<(ui::Hud, Config)> = None;
@@ -7521,7 +7567,7 @@ fn mission_for_screenshot(
             }
             h.tick(game, &mut hijack_input, tick);
             hijack_input.button(Action::Use, false);
-            h.place(game);
+            h.place(game, tick);
             h.seat(game, tick);
             hijack_t += tick;
             let on_foot = game
@@ -8473,14 +8519,31 @@ fn mission_for_screenshot(
         // scripts load the retry save taken as the contract started,
         // `Pg.LoadGame("retry")`, and it starts again), or Continue (the
         // contract is cancelled and goes back on offer, and she goes to
-        // take it again as a player would).
+        // take it again as a player would). Her deaths get fewer Retries
+        // than the scripts' own cancels, and once her tries are up she
+        // stops there ([`AUTOPLAY_DEATH_TRIES`]) rather than take the
+        // contract again from its offer.
         if auto.is_some() && link.contracts_cancelled() > cancels_seen {
             cancels_seen = link.contracts_cancelled();
             failed_contract = on_contract.as_ref().map(|(c, _)| c.clone());
+            let died = link.cancelled_by_death() > death_cancels;
+            death_cancels = link.cancelled_by_death();
+            if died {
+                cancel_deaths = Some(death_tries.end_one(failed_contract.as_deref()));
+            } else if continue_due.is_none() {
+                // One more cancel before she has answered a death's leaves
+                // it a death's.
+                cancel_deaths = None;
+            }
             continue_due = Some(i + (3.0 / tick).round() as u32);
             eprintln!(
-                "autoplay: contract cancelled ({cancels_seen} so far) after {:.1} s of play",
-                i as f32 * tick
+                "autoplay: contract cancelled ({cancels_seen} so far) after {:.1} s of play{}",
+                i as f32 * tick,
+                if died {
+                    ": by her death"
+                } else {
+                    ": by the scripts, not her death"
+                }
             );
         }
         if auto.is_some()
@@ -8489,7 +8552,7 @@ fn mission_for_screenshot(
         {
             continue_due = None;
             let allowed = link.fanfare_allows_retry(seq);
-            if retry_or_continue(link.has_retry(), allowed, retries) {
+            if retry_or_continue(link.has_retry(), allowed, retries, cancel_deaths) {
                 retries += 1;
                 eprintln!(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
@@ -8506,6 +8569,14 @@ fn mission_for_screenshot(
                     }
                 );
                 link.answer_fanfare(seq, false);
+                // m2-nightly reads this line (`stopped_by`, its tries.rs).
+                if out_of_tries(cancel_deaths) && play_done.is_none() {
+                    eprintln!(
+                        "autoplay: out of tries: her deaths ended {AUTOPLAY_DEATH_TRIES} tries at the contract, she stops after {:.1} s of play",
+                        i as f32 * tick
+                    );
+                    play_done = Some(i);
+                }
             }
         }
         // A timed fanfare the scripts wait on (an outpost contact's
@@ -9150,7 +9221,7 @@ fn hijack_for_screenshot(
         hijacks.tick(game, &mut input, tick);
         input.button(Action::Use, false);
         game.step(Intent::default(), tick);
-        hijacks.place(game);
+        hijacks.place(game, tick);
         hijacks.seat(game, tick);
         t += tick;
         if hud.game.is_some() {
@@ -15670,8 +15741,70 @@ fn demolish_for_screenshot(
     Ok(())
 }
 
-/// A frame this long logs a `hitch:` line with its parts' times.
-const HITCH: Duration = Duration::from_millis(100);
+/// A frame this long always logs a `hitch:` line with its parts' times.
+const HITCH_MS: f32 = 100.0;
+/// One this long does when it also took [`HITCH_OVER`] times what frames
+/// lately take: a stutter shows, and a steady 17 frames a second doesn't
+/// log every one of them.
+const HITCH_LEAST_MS: f32 = 50.0;
+const HITCH_OVER: f32 = 1.5;
+
+/// Tells the frames that log a `hitch:` line from the rest. Invented, as
+/// all the log is.
+#[derive(Debug, Default)]
+struct Hitches {
+    /// Milliseconds a frame lately, as a running average.
+    usual: f32,
+}
+
+impl Hitches {
+    /// Takes in a frame of `ms`: what frames usually took before it, when
+    /// it is a hitch.
+    fn note(&mut self, ms: f32) -> Option<f32> {
+        let usual = self.usual;
+        self.usual = if usual > 0.0 {
+            usual * 0.9 + ms * 0.1
+        } else {
+            ms
+        };
+        (ms >= HITCH_MS || (ms >= HITCH_LEAST_MS && ms >= usual * HITCH_OVER)).then_some(usual)
+    }
+}
+
+/// The spans a frame is made of, none within another.
+const FRAME_PARTS: [&str; 5] = ["ticks", "hud", "stream", "draw", "present"];
+
+/// Milliseconds of a frame of `ms` in none of [`FRAME_PARTS`].
+fn untimed(ms: f32, spent: &[(&'static str, Duration)]) -> f32 {
+    let timed: f32 = spent
+        .iter()
+        .filter(|(name, _)| FRAME_PARTS.contains(name))
+        .map(|(_, t)| t.as_secs_f32() * 1000.0)
+        .sum();
+    (ms - timed).max(0.0)
+}
+
+/// The vehicles there are, for the log: all, those with a body in the
+/// world, wrecks, and the road traffic out against the most its zone
+/// wants (0x82266090).
+fn vehicle_line(vehicles: &[scene::ParkedVehicle], (out, wanted): (usize, usize)) -> String {
+    format!(
+        "{} vehicles ({} in the world, {} wrecked, road traffic {out} of {wanted} wanted)",
+        vehicles.len(),
+        vehicles.iter().filter(|v| v.id.is_some()).count(),
+        vehicles.iter().filter(|v| v.wrecked).count(),
+    )
+}
+
+/// The GPU's milliseconds in each stage, by name.
+fn stage_line(stages: &[f64]) -> String {
+    m2_render::gpu::timer::STAGES
+        .iter()
+        .zip(stages)
+        .map(|(name, ms)| format!("{name} {ms:.2}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Seconds between the frame-rate lines play logs ([`Pace`]).
 const PACE_EVERY: f32 = 30.0;
@@ -15744,11 +15877,7 @@ impl Pace {
 /// CPU's milliseconds encoding each stage and finishing the submit.
 fn gpu_line(g: &m2_render::gpu::timer::GpuTimes) -> String {
     let n = f64::from(g.frames.max(1));
-    let stages: Vec<String> = m2_render::gpu::timer::STAGES
-        .iter()
-        .zip(g.stages)
-        .map(|(name, ms)| format!("{name} {:.2}", ms / n))
-        .collect();
+    let stages = stage_line(&g.stages.map(|ms| ms / n));
     let c = f64::from(g.cpu_frames.max(1));
     let cpu: Vec<String> = m2_render::gpu::timer::STAGES
         .iter()
@@ -15757,10 +15886,11 @@ fn gpu_line(g: &m2_render::gpu::timer::GpuTimes) -> String {
         .map(|(name, ms)| format!("{name} {:.2}", ms / c))
         .collect();
     format!(
-        "ms a frame {:.2} over {} frames ({}); encode cpu ms a frame ({})",
+        "ms a frame {:.2} over {} frames ({stages}), slowest {:.2} ({}); encode cpu ms a frame ({})",
         g.per_frame(),
         g.frames,
-        stages.join(", "),
+        g.slowest.iter().sum::<f64>(),
+        stage_line(&g.slowest),
         cpu.join(", ")
     )
 }
@@ -15800,6 +15930,7 @@ struct Running {
     fps: (Instant, u32),
     /// The frame rate as logged ([`Pace`]).
     pace: Pace,
+    hitches: Hitches,
     title: String,
     hud: ui::Hud,
     egui: egui_winit::State,
@@ -16169,6 +16300,7 @@ impl App {
             lag: Duration::ZERO,
             fps: (Instant::now(), 0),
             pace: Pace::default(),
+            hitches: Hitches::default(),
             egui,
             hud,
             mission: match (&self.install, &self.mode) {
@@ -16509,8 +16641,10 @@ impl Running {
         // With no tick due this frame draws the last one's step again, and
         // the motion blur keeps to it.
         self.game.scene.repeated_frame = self.lag < TICK;
+        let mut ticks = 0;
         while self.lag >= TICK {
             self.lag -= TICK;
+            ticks += 1;
             spans::time("ticks", || self.tick(config, event_loop));
         }
         // The new game's cover is updated once a frame, as the 360's
@@ -16828,13 +16962,27 @@ impl Running {
         }
         // A hitch's frame logs what it spent its time on, which the
         // pace line's sums over its span can't tell apart.
-        let took = now.elapsed();
+        let took = now.elapsed().as_secs_f32() * 1000.0;
         let parts = spans::take_frame();
-        if took >= HITCH {
+        if let Some(usual) = self.hitches.note(took) {
+            let s = &self.game.scene;
+            // The GPU runs behind: the newest frame it has given times for.
+            let gpu = match self.backend.last_gpu_times() {
+                Some((stages, ago)) => format!(
+                    "{:.1} ms {ago} frames before ({})",
+                    stages.iter().sum::<f64>(),
+                    stage_line(&stages)
+                ),
+                None => "not timed".to_owned(),
+            };
             eprintln!(
-                "hitch: {:.0} ms frame; ms: {}",
-                took.as_secs_f32() * 1000.0,
-                spans::describe(&parts, 1.0, 10)
+                "hitch: {took:.0} ms frame, usually {usual:.0}, {ticks} ticks; ms: {}, untimed {:.0}; gpu {gpu}; {}; {}, {} people, {} chunks",
+                spans::describe(&parts, 1.0, 14),
+                untimed(took, &parts),
+                self.backend.last_draw_work().line(),
+                vehicle_line(&s.vehicles, self.game.roads.tally()),
+                s.people.npcs.len(),
+                s.chunks.len(),
             );
         }
         if let Some((line, span)) = self.pace.frame(now, (w, h)) {
@@ -16853,17 +17001,19 @@ impl Running {
             let gpu = self
                 .backend
                 .take_gpu_times()
-                .map(|g| format!("; gpu {}", gpu_line(&g)))
-                .unwrap_or_default();
+                .map_or("; gpu not timed".to_owned(), |g| {
+                    format!("; gpu {}", gpu_line(&g))
+                });
+            let work = self.backend.take_draw_work().line();
             eprintln!(
-                "{line}; at ({:.0}, {:.0}), {} vehicles, {} people, {} riders{objects}, {} draws a frame; ms a second: {}{lua}{gpu}",
+                "{line}; at ({:.0}, {:.0}), {}, {} people, {} riders{objects}, {} draws a frame; {work}; ms a second: {}{lua}{gpu}",
                 p.x,
                 p.z,
-                s.vehicles.len(),
+                vehicle_line(&s.vehicles, self.game.roads.tally()),
                 s.people.npcs.len(),
                 s.riders.len(),
                 spans::take_draws(),
-                spans::describe(&spans::take(), span, 12)
+                spans::describe(&spans::take(), span, 16)
             );
         }
         Ok(())
@@ -17837,7 +17987,7 @@ impl Running {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
         }
         if let Some(h) = &mut self.hijacks {
-            h.place(&mut self.game);
+            h.place(&mut self.game, TICK.as_secs_f32());
             h.seat(&mut self.game, TICK.as_secs_f32());
         }
         if let Some(m) = &mut self.mission {
@@ -18735,17 +18885,47 @@ mod tests {
 
     #[test]
     fn autoplay_retries_a_failed_contract_only_with_a_retry_save_and_not_forever() {
-        assert!(retry_or_continue(true, true, 0));
-        assert!(retry_or_continue(true, true, AUTOPLAY_RETRIES - 1));
-        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES));
+        assert!(retry_or_continue(true, true, 0, None));
+        assert!(retry_or_continue(true, true, AUTOPLAY_RETRIES - 1, None));
+        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES, None));
         assert!(
-            !retry_or_continue(false, true, 0),
+            !retry_or_continue(false, true, 0, None),
             "no retry save: Continue"
         );
         assert!(
-            !retry_or_continue(true, false, 0),
+            !retry_or_continue(true, false, 0, None),
             "a wager's fanfare: Continue"
         );
+    }
+
+    // The owner's rule for the nightly (2026-12-26): three tries at a
+    // contract may end in her death; the scripts' own cancels keep the
+    // longer count, whatever her deaths before them.
+    #[test]
+    fn autoplay_has_three_tries_at_a_contract_when_she_dies() {
+        let mut tries = DeathTries::default();
+        let mut die = |c: &str, retries| {
+            let deaths = Some(tries.end_one(Some(c)));
+            (
+                retry_or_continue(true, true, retries, deaths),
+                out_of_tries(deaths),
+            )
+        };
+        assert_eq!(die("PmcCon001", 0), (true, false));
+        assert_eq!(die("PmcCon001", 1), (true, false));
+        assert_eq!(die("PmcCon001", 2), (false, true), "the third is the last");
+        // Another contract starts its own count.
+        assert_eq!(die("PmcCon002", 2), (true, false));
+        // A race's timer: up to the longer count, and never out of tries.
+        for retries in 0..AUTOPLAY_RETRIES {
+            assert!(retry_or_continue(true, true, retries, None));
+        }
+        assert!(!out_of_tries(None));
+        // The longer count holds her deaths too.
+        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES, Some(1)));
+        // A wager offers no Retry, but her tries at it still run out.
+        assert!(!retry_or_continue(true, false, 0, Some(1)));
+        assert!(!out_of_tries(Some(1)));
     }
 
     #[test]
@@ -19004,6 +19184,56 @@ mod tests {
         let mut once = launch;
         once.again(&Again::Save(path), false);
         assert!(!once.to_front_end && once.start_save.is_none() && once.load.is_none());
+    }
+
+    #[test]
+    fn a_stutter_logs_and_a_steady_slow_frame_rate_does_not() {
+        let mut h = Hitches::default();
+        // A steady 17 frames a second (#1759's city), once it is usual.
+        assert!(h.note(59.0).is_some(), "nothing was usual yet");
+        assert!((0..100).all(|_| h.note(59.0).is_none()));
+        let usual = h.note(95.0).expect("half as long again");
+        assert!((usual - 59.0).abs() < 0.1, "{usual}");
+        // A quick game's stutter under the limit is let be; one past 100 ms
+        // always logs.
+        let mut h = Hitches::default();
+        assert!((0..100).all(|_| h.note(8.0).is_none()));
+        assert!(h.note(40.0).is_none());
+        assert!(h.note(60.0).is_some());
+        let mut h = Hitches::default();
+        assert!((0..100).all(|_| h.note(110.0).is_some()));
+    }
+
+    #[test]
+    fn a_hitch_s_untimed_rest_leaves_out_what_is_within_other_spans() {
+        let ms = Duration::from_millis;
+        let spent = [
+            ("ticks", ms(60)),
+            ("strike: harm", ms(50)),
+            ("present", ms(20)),
+            ("present: window wait", ms(15)),
+        ];
+        assert!((untimed(100.0, &spent) - 20.0).abs() < 1e-3);
+        assert_eq!(untimed(70.0, &spent), 0.0);
+    }
+
+    #[test]
+    fn the_logs_name_the_gpu_s_slowest_frame_and_the_vehicles() {
+        let mut g = m2_render::gpu::timer::GpuTimes {
+            frames: 2,
+            stages: [4.0, 40.0, 2.0, 0.0, 10.0],
+            ..Default::default()
+        };
+        g.keep_slowest([3.0, 30.0, 1.0, 0.0, 5.0]);
+        let line = gpu_line(&g);
+        assert!(line.starts_with(
+            "ms a frame 28.00 over 2 frames (shadows 2.00, world 20.00, water 1.00, glows 0.00, \
+             post 5.00), slowest 39.00 (shadows 3.00, world 30.00,"
+        ));
+        assert_eq!(
+            vehicle_line(&[], (12, 16)),
+            "0 vehicles (0 in the world, 0 wrecked, road traffic 12 of 16 wanted)"
+        );
     }
 
     #[test]

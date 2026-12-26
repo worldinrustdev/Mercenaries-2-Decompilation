@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use m2_math::glam::{Mat4, Quat, Vec3, Vec4, Vec4Swizzles};
+use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
     BackendError, BlendMode, BufferUsage, DepthFade, DetailMap, DrawCall, DrawQueue, Geometry,
     IndexBufferDesc, IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, Primitive,
@@ -40,6 +40,7 @@ use m2_assets::{Model, Ucfx};
 use m2_assets::model::MODEL_TYPE;
 
 use crate::assets::{AssetError, DecodedTexture, Install};
+use crate::coarse_log::{self, Coarse};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
 use crate::scatter::{self, CellScatter};
@@ -802,6 +803,10 @@ pub struct World {
     /// ([`ground_key`]).
     terrain_materials: HashMap<Vec<u32>, MaterialId>,
     sea: (VertexBufferHandle, IndexBufferHandle, MaterialId),
+    /// The sea with the water heights' dry cells left out
+    /// ([`sea_with_gaps`]), and its index count: drawn in place of the
+    /// plane where the heights have such cells.
+    sea_gaps: Option<(VertexBufferHandle, IndexBufferHandle, u32)>,
     /// The rivers, pools and lakes above the sea, from the game's water
     /// heights ([`inland_water`]), and their index count.
     inland: Option<(VertexBufferHandle, IndexBufferHandle, u32)>,
@@ -978,6 +983,7 @@ impl World {
         materials.pin(foam);
         let foam = materials.texture(foam).map(|(t, _)| t);
         let sea = sea_plane(backend, materials, settings.sea_level, foam)?;
+        let sea_gaps = sea_gaps(backend, heights.as_ref(), settings.sea_level)?;
         let mut world = Self {
             index,
             settings,
@@ -1007,6 +1013,7 @@ impl World {
             by_entity,
             terrain_materials: HashMap::new(),
             sea,
+            sea_gaps,
             inland,
             cloud_noise,
             sun_flare,
@@ -1352,6 +1359,99 @@ impl World {
                     if d <= reach {
                         out.push((i, d));
                     }
+                }
+            }
+        }
+        out
+    }
+
+    /// What the island draws below its finest level close to `at`: its
+    /// placed objects' models and textures, and its ground scatter's
+    /// textures ([`crate::coarse_log`]).
+    pub fn coarse_near(&self, materials: &MaterialCache, at: Vec3) -> Vec<Coarse> {
+        let mut out = Vec::new();
+        for (i, d) in self.near(at, coarse_log::CLOSE) {
+            let o = &self.index.objects[i];
+            let Some(m) = self.object_model(i) else {
+                continue;
+            };
+            let destroyed = self.destroyed.contains(&i);
+            if self.hidden.contains(&o.model) || destroyed && !m.has_wreck() {
+                continue;
+            }
+            // A merged batch whose members all draw by their own models.
+            if !m.tiny_members.is_empty()
+                && (m.tiny_members.iter()).all(|e| {
+                    (self.by_entity.get(e)).is_some_and(|&j| j != i && self.member_drawn(j, at))
+                })
+            {
+                continue;
+            }
+            let owner = format!(
+                "placed object {:08x}{} at [{:.0}, {:.0}] {d:.0} m off, read whole",
+                o.entity,
+                if destroyed { " (destroyed)" } else { "" },
+                o.position.x,
+                o.position.z
+            );
+            out.extend(coarse_log::of_model(&owner, m, materials));
+        }
+        // Those that are loose bodies, from the start or knocked loose,
+        // where they lie, as `draw` has them.
+        for i in self.knocked_near(at, coarse_log::CLOSE + BUCKET) {
+            let o = &self.index.objects[i];
+            let (Some(m), Some(loose), Some(pieces)) = (
+                self.object_model(i),
+                self.loose.get(&o.model),
+                self.knocked.get(&i),
+            ) else {
+                continue;
+            };
+            let destroyed = self.destroyed.contains(&i);
+            let places: Vec<Mat4> = (pieces.iter())
+                .filter_map(|&d| self.physics.debris_place(d))
+                .collect();
+            if destroyed && !m.has_wreck() || places.len() != pieces.len() {
+                continue;
+            }
+            let placed = Mat4::from_rotation_translation(o.rotation, o.position);
+            let nearest = m.nearest_piece(
+                at,
+                placed,
+                &loose.posed(placed, &places),
+                m.hidden_as(loose.breaks || destroyed),
+                loose.flying(),
+            );
+            let Some((d, lies)) = nearest.filter(|n| n.0 <= coarse_log::CLOSE) else {
+                continue;
+            };
+            let owner = format!(
+                "placed object {:08x} (a loose body{}) at [{:.0}, {:.0}] {d:.0} m off, read whole",
+                o.entity,
+                if destroyed { ", destroyed" } else { "" },
+                lies.x,
+                lies.z
+            );
+            out.extend(coarse_log::of_model(&owner, m, materials));
+        }
+        for (&cell, slot) in &self.scatter {
+            let Slot::Ready(clumps) = slot else { continue };
+            for c in clumps {
+                if self.hide_grass && c.cut_out {
+                    continue;
+                }
+                let runs = c.instances.chunks(CLUMP_RUN).zip(&c.bounds);
+                let close = runs
+                    .filter(|(_, (centre, r))| centre.distance(at) <= coarse_log::CLOSE + r)
+                    .flat_map(|(run, _)| run)
+                    .any(|m| m.w_axis.truncate().distance(at) <= coarse_log::CLOSE);
+                if close {
+                    out.extend(coarse_log::of_textures(
+                        &format!("ground scatter of cell {cell:08x}"),
+                        None,
+                        materials.material_textures_held(c.material),
+                        materials,
+                    ));
                 }
             }
         }
@@ -1780,9 +1880,11 @@ impl World {
                 Loaded::Terrain(request, mesh) => {
                     if let Ok(m) = &mesh {
                         let drawn = m.surfaces.iter().flat_map(TerrainSurface::textures);
-                        if self.read_again_if_freed(materials, request, drawn.map(|t| t.0)) {
+                        let drawn: Vec<u32> = drawn.map(|t| t.0).collect();
+                        if self.read_again_if_freed(materials, request, drawn.iter().copied()) {
                             continue;
                         }
+                        materials.want_whole(drawn);
                     }
                     self.in_flight.remove(&request);
                     let collision = mesh
@@ -1855,6 +1957,9 @@ impl World {
                             self.models.remove(&hash);
                             continue;
                         }
+                        // One sent before, freed and read again by a prop
+                        // at a coarser level did not come with it (#1754).
+                        materials.want_whole(m.texture_requests().iter().map(|&(t, _)| t));
                     }
                     let collide = self.collided.insert(hash);
                     self.model_seen.insert(hash, std::time::Instant::now());
@@ -1988,13 +2093,11 @@ impl World {
                             .meshes
                             .iter()
                             .filter(|m| m.material.flags & flags::HIDDEN == 0);
-                        if self.read_again_if_freed(
-                            materials,
-                            request,
-                            drawn.filter_map(|m| m.texture()),
-                        ) {
+                        let drawn: Vec<u32> = drawn.filter_map(|m| m.texture()).collect();
+                        if self.read_again_if_freed(materials, request, drawn.iter().copied()) {
                             continue;
                         }
+                        materials.want_whole(drawn);
                     }
                     self.in_flight.remove(&request);
                     let slot = match found {
@@ -2416,6 +2519,16 @@ impl World {
         let (vb, ib, material) = self.sea;
         // Follows the camera so its edge is never in view.
         let centre = Vec3::new(eye.x, self.settings.sea_level, eye.z);
+        // With gaps it stays where the gaps are, wide enough past the map.
+        let (vb, ib, count, world) = match self.sea_gaps {
+            Some((vb, ib, count)) => (vb, ib, count, Mat4::IDENTITY),
+            None => (
+                vb,
+                ib,
+                6,
+                Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z)),
+            ),
+        };
         queue.push(Primitive {
             call: DrawCall {
                 material,
@@ -2424,10 +2537,10 @@ impl World {
                 geometry: Geometry::Indexed {
                     buffer: ib,
                     first: 0,
-                    count: 6,
+                    count,
                     base_vertex: 0,
                 },
-                world: Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z)),
+                world,
                 skin: None,
                 instances: None,
                 uv_offset: [0.0; 2],
@@ -3279,6 +3392,15 @@ fn inland_water(
     if indices.is_empty() {
         return Ok(None);
     }
+    water_mesh(backend, &vertices, &indices).map(Some)
+}
+
+/// Uploads a water surface in the simple layout, and its index count.
+fn water_mesh(
+    backend: &mut dyn RenderBackend,
+    vertices: &[f32],
+    indices: &[u32],
+) -> Result<(VertexBufferHandle, IndexBufferHandle, u32), BackendError> {
     let vertex_count = (vertices.len() / 8) as u32;
     let bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
     let vb = backend.create_vertex_buffer(
@@ -3299,7 +3421,95 @@ fn inland_water(
         },
         Some(&bytes),
     )?;
-    Ok(Some((vb, ib, count)))
+    Ok((vb, ib, count))
+}
+
+/// How far the sea reaches past the water heights' edge, metres: as far as
+/// the plane that follows the camera reaches ([`sea_plane`]).
+const SEA_REACH: f32 = 10_000.0;
+
+/// The sea without the cells the water heights call dry
+/// ([`WaterHeights::cell_dry`]), as points (x, z) and triangles wound as
+/// [`sea_plane`]'s; `None` where no cell is dry (the plane does). A cell
+/// with any wet point keeps its whole square of sea, and past the grid it
+/// is all sea ([`Physics::sea_at`] holds the same for swimmers and boats).
+///
+/// Every edge is shared by whole triangles, round the grid too, so no
+/// cracks show between them.
+fn sea_with_gaps(water: &WaterHeights) -> Option<(Vec<[f32; 2]>, Vec<u32>)> {
+    let (columns, rows) = (water.columns, water.rows);
+    let cells = || (0..rows.saturating_sub(1)).flat_map(|r| (0..columns - 1).map(move |c| (c, r)));
+    if !cells().any(|(c, r)| water.cell_dry(c, r)) {
+        return None;
+    }
+    let place = |c: usize, r: usize| {
+        [
+            water.origin[0] + c as f32 * water.cell,
+            water.origin[1] + r as f32 * water.cell,
+        ]
+    };
+    let mut points: Vec<[f32; 2]> = (0..rows)
+        .flat_map(|r| (0..columns).map(move |c| place(c, r)))
+        .collect();
+    let at = |c: usize, r: usize| (r * columns + c) as u32;
+    let mut indices = Vec::new();
+    for (c, r) in cells().filter(|&(c, r)| !water.cell_dry(c, r)) {
+        let [a, b, d, e] = [at(c, r), at(c, r + 1), at(c + 1, r + 1), at(c + 1, r)];
+        indices.extend([a, b, d, a, d, e]);
+    }
+    // Round the grid: from each outer corner a fan to the side after it,
+    // and one triangle on to the next corner.
+    let (low, high) = (place(0, 0), place(columns - 1, rows - 1));
+    let first = points.len() as u32;
+    points.extend([
+        [low[0] - SEA_REACH, low[1] - SEA_REACH],
+        [low[0] - SEA_REACH, high[1] + SEA_REACH],
+        [high[0] + SEA_REACH, high[1] + SEA_REACH],
+        [high[0] + SEA_REACH, low[1] - SEA_REACH],
+    ]);
+    let sides: [Vec<u32>; 4] = [
+        (0..rows).map(|r| at(0, r)).collect(),
+        (0..columns).map(|c| at(c, rows - 1)).collect(),
+        (0..rows).rev().map(|r| at(columns - 1, r)).collect(),
+        (0..columns).rev().map(|c| at(c, 0)).collect(),
+    ];
+    for (i, side) in sides.iter().enumerate() {
+        let (corner, next) = (first + i as u32, first + (i as u32 + 1) % 4);
+        for edge in side.windows(2) {
+            indices.extend([corner, edge[1], edge[0]]);
+        }
+        indices.extend([corner, next, side[side.len() - 1]]);
+    }
+    Some((points, indices))
+}
+
+/// Uploads [`sea_with_gaps`] at `level`, and its index count; `None`
+/// without the heights or a dry cell in them.
+fn sea_gaps(
+    backend: &mut dyn RenderBackend,
+    water: Option<&WaterHeights>,
+    level: f32,
+) -> Result<Option<(VertexBufferHandle, IndexBufferHandle, u32)>, BackendError> {
+    let Some(water) = water else {
+        eprintln!("sea: no water heights read: drawn everywhere at {level:.1}");
+        return Ok(None);
+    };
+    let Some((points, indices)) = sea_with_gaps(water) else {
+        eprintln!("sea: no dry cell in the water heights: drawn everywhere at {level:.1}");
+        return Ok(None);
+    };
+    let cells = (water.columns - 1) * (water.rows - 1);
+    // The triangles round the grid: one a side's edge, and four.
+    let round = 2 * (water.columns + water.rows - 2) + 4;
+    eprintln!(
+        "sea: at {level:.1}, left out of the {} of {cells} cells the water heights call dry",
+        cells - (indices.len() / 3 - round) / 2
+    );
+    let vertices: Vec<f32> = points
+        .iter()
+        .flat_map(|&[x, z]| [x, level, z, 0.0, 1.0, 0.0, 0.0, 0.0])
+        .collect();
+    water_mesh(backend, &vertices, &indices).map(Some)
 }
 
 /// Water once added by hand where the grid, read two points early, had
@@ -3414,41 +3624,7 @@ pub fn sea_plane(
     Ok((vb, ib, material))
 }
 
-/// The four side planes of a view's frustum, facing in. Near and far are
-/// left out: distance limits what is drawn already, and so the planes
-/// hold for either depth convention.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Frustum([Vec4; 4]);
-
-impl Frustum {
-    /// The frustum of `view_proj` (projection times view).
-    pub fn from_view_proj(m: Mat4) -> Self {
-        let (r0, r1, r3) = (m.row(0), m.row(1), m.row(3));
-        Self([r3 + r0, r3 - r0, r3 + r1, r3 - r1].map(|p| p / p.xyz().length().max(1e-6)))
-    }
-
-    /// Everything is in view.
-    pub fn everything() -> Self {
-        Self([Vec4::new(0.0, 0.0, 0.0, 1.0); 4])
-    }
-
-    /// Whether any of the sphere at `centre` of `radius` may be in view.
-    pub fn sees(&self, centre: Vec3, radius: f32) -> bool {
-        self.0.iter().all(|p| p.xyz().dot(centre) + p.w >= -radius)
-    }
-
-    /// How far in front of the eye `p` is along the view (0 for
-    /// [`everything`](Self::everything)).
-    pub fn depth(&self, p: Vec3) -> f32 {
-        // The left and right planes lean alike either side of the view.
-        let ahead = self.0[0] + self.0[1];
-        let length = ahead.xyz().length();
-        if length < 1e-4 {
-            return 0.0;
-        }
-        (ahead.xyz().dot(p) + ahead.w) / length
-    }
-}
+pub use m2_render::Frustum;
 
 /// The placed objects of models `models` (by `by_model`), in object
 /// order whatever order the models come in: a `HashMap`'s iteration
@@ -3507,6 +3683,7 @@ mod tests {
         let texture = crate::assets::DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
@@ -3625,6 +3802,7 @@ mod tests {
             by_entity: HashMap::new(),
             terrain_materials: HashMap::new(),
             sea,
+            sea_gaps: None,
             inland: None,
             cloud_noise: None,
             sun_flare: None,
@@ -3644,10 +3822,94 @@ mod tests {
         (world, asked, send)
     }
 
+    fn heights(columns: usize, rows: usize, dry: &[(usize, usize)]) -> WaterHeights {
+        let mut heights = vec![-36.0; columns * rows];
+        for &(c, r) in dry {
+            heights[r * columns + c] = m2_assets::water::NO_WATER;
+        }
+        WaterHeights {
+            columns,
+            rows,
+            cell: 32.0,
+            origin: [-64.0, -48.0],
+            heights,
+            wet: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_sea_is_drawn_once_everywhere_but_in_the_dry_cells() {
+        // Five points by four; the four round cell (1, 1) are dry, and one
+        // more, which alone dries no cell.
+        let w = heights(5, 4, &[(1, 1), (2, 1), (1, 2), (2, 2), (4, 0)]);
+        let (points, indices) = sea_with_gaps(&w).unwrap();
+        let twice_area = |[a, b, c]: [[f32; 2]; 3]| {
+            f64::from(b[0] - a[0]) * f64::from(c[1] - a[1])
+                - f64::from(b[1] - a[1]) * f64::from(c[0] - a[0])
+        };
+        let triangles: Vec<[[f32; 2]; 3]> = indices
+            .chunks(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| points[i as usize]))
+            .collect();
+        // Wound as the sea plane's own two: (-h, h), (h, h), (h, -h).
+        assert!(twice_area([[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]]) < 0.0);
+        assert!(triangles.iter().all(|&t| twice_area(t) < 0.0));
+        // As much as the whole square less the one dry cell.
+        let sum: f64 = triangles.iter().map(|&t| -twice_area(t) / 2.0).sum();
+        let whole = (128.0 + 20_000.0) * (96.0 + 20_000.0) - 32.0 * 32.0;
+        assert!((sum - whole).abs() < 1.0, "{sum} {whole}");
+        // And each place under just one triangle, or none where dry.
+        let mut p = Physics::new();
+        p.set_water(-36.0);
+        p.set_inland(Arc::new(w));
+        for (x, z) in [
+            (-15.0, 1.3),
+            (-31.0, -15.0),
+            (-33.0, 1.3),
+            (1.7, 1.3),
+            (60.3, -47.1),
+            (-63.1, 47.3),
+            (70.3, 5.1),
+            (-500.3, 41.7),
+            (3.1, 900.7),
+            (9_000.3, -9_500.7),
+        ] {
+            let over = triangles
+                .iter()
+                .filter(|&&[a, b, c]| {
+                    let q = [x, z];
+                    [[a, b, q], [b, c, q], [c, a, q]]
+                        .iter()
+                        .all(|&t| twice_area(t) < 0.0)
+                })
+                .count();
+            let dry = (-32.0..0.0).contains(&x) && (-16.0..16.0).contains(&z);
+            assert_eq!(over, usize::from(!dry), "at {x}, {z}");
+            // Swimmers and boats go by the same.
+            assert_eq!(p.sea_at(x, z), (!dry).then_some(-36.0), "at {x}, {z}");
+        }
+    }
+
+    #[test]
+    fn without_a_dry_cell_the_sea_stays_the_plane() {
+        let mut backend = NullBackend::default();
+        assert!(sea_with_gaps(&heights(3, 3, &[(1, 1)])).is_none());
+        for w in [None, Some(&heights(3, 3, &[(1, 1)]))] {
+            assert!(sea_gaps(&mut backend, w, -36.0).unwrap().is_none());
+        }
+        let all: Vec<_> = (0..9).map(|i| (i % 3, i / 3)).collect();
+        let (_, _, count) = sea_gaps(&mut backend, Some(&heights(3, 3, &all)), -36.0)
+            .unwrap()
+            .unwrap();
+        // Only what lies round the grid: 8 edges and 4 corners.
+        assert_eq!(count, 12 * 3);
+    }
+
     fn plain_texture() -> crate::assets::DecodedTexture {
         crate::assets::DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![255; 4]],
             alpha: false,
             linear: false,
@@ -3895,6 +4157,311 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(first.len(), 400);
+    }
+
+    /// A texture 4 wide of one `finest` wide, as the level it was read at
+    /// left it.
+    fn texture_of(finest: u32) -> crate::assets::DecodedTexture {
+        crate::assets::DecodedTexture {
+            width: 4,
+            height: 4,
+            finest: (finest, finest),
+            mips: vec![vec![255; 64]],
+            ..plain_texture()
+        }
+    }
+
+    /// A model drawn with `texture` alone, in place of the osprey's own
+    /// materials.
+    fn model_with(hash: u32, texture: u32) -> CpuModel {
+        let mut m = crate::osprey::model();
+        m.hash = hash;
+        for material in &mut m.materials {
+            *material = road_material(texture);
+        }
+        m
+    }
+
+    /// Puts the island's one object, of model 5, at the origin, and has the
+    /// loader send texture 7 whole and then the model.
+    fn stand_one(
+        world: &mut World,
+        send: &Sender<Loaded>,
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        model: CpuModel,
+    ) {
+        let whole = crate::assets::DecodedTexture {
+            finest: (4, 4),
+            ..texture_of(4)
+        };
+        send.send(Loaded::Texture(7, Some(whole))).unwrap();
+        stand_unsent(world, send, backend, materials, model);
+    }
+
+    /// As [`stand_one`], the loader sending the model alone.
+    fn stand_unsent(
+        world: &mut World,
+        send: &Sender<Loaded>,
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        model: CpuModel,
+    ) {
+        let object = ObjectPlacement {
+            entity: 0x99,
+            model: 5,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        };
+        world.index = Arc::new(WorldIndex {
+            objects: vec![object],
+            ..Default::default()
+        });
+        world.objects.insert(bucket(0.0, 0.0), vec![0]);
+        world.by_model.insert(5, vec![0]);
+        world.models.insert(5, Slot::Loading);
+        world.model_asked.insert(5, 0);
+        send.send(Loaded::Model(5, Ok(Box::new(model)))).unwrap();
+        world.receive(backend, materials).unwrap();
+        assert!(matches!(world.models.get(&5), Some(Slot::Ready(_))));
+    }
+
+    /// Has a far prop's model bring texture 7 in at `level` and hold it, its
+    /// own material drawing with it.
+    fn a_prop_holds_seven(
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        level: u8,
+    ) -> GpuModel {
+        let read = if level == 0 {
+            whole_seven()
+        } else {
+            texture_of(16)
+        };
+        materials
+            .add_texture_at(backend, 7, Some(&read), level)
+            .unwrap();
+        let mut prop = GpuModel::upload(backend, materials, &model_with(6, 7)).unwrap();
+        prop.hold_texture_level(materials, level);
+        prop
+    }
+
+    /// Texture 7 as level 0 has it: 16 wide.
+    fn whole_seven() -> crate::assets::DecodedTexture {
+        crate::assets::DecodedTexture {
+            width: 16,
+            height: 16,
+            mips: vec![vec![255; 16 * 16 * 4]],
+            ..texture_of(16)
+        }
+    }
+
+    // Issue 1754: a far prop's model read texture 7 at level 3 and the
+    // island's object close by, sharing it, wants it whole. The finest level
+    // any holder asks for wins (`Res_AddLevelRef` 0x82847D98): it is read
+    // again whole and both draw with that one. Until it is in, the log names
+    // the object.
+    #[test]
+    fn a_shared_texture_a_far_model_left_coarse_is_read_whole() {
+        // The loader sends the texture with the object, or had sent it
+        // before (it was freed since, and the prop read it).
+        for sent in [true, false] {
+            let mut backend = NullBackend::new();
+            let mut materials = MaterialCache::new();
+            let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+            let prop = a_prop_holds_seven(&mut backend, &mut materials, 3);
+            let coarse = materials.texture(7).unwrap().0;
+            let model = model_with(5, 7);
+            if sent {
+                stand_one(&mut world, &send, &mut backend, &mut materials, model);
+            } else {
+                stand_unsent(&mut world, &send, &mut backend, &mut materials, model);
+            }
+
+            assert_eq!(materials.texture_level(7), Some(3));
+            let found = world.coarse_near(&materials, Vec3::ZERO);
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].model, found[0].texture), (Some(5), Some(7)));
+            assert_eq!(
+                found[0].line,
+                "coarse: placed object 00000099 at [0, 0] 0 m off, read whole, model 00000005: \
+                 texture 00000007 is 4x4 of 16x16, read at level 3, level 0 asked for"
+            );
+            // Far from it, nothing is said.
+            assert!(world.coarse_near(&materials, Vec3::X * 150.0).is_empty());
+
+            let asked = materials.relevel_with(&mut backend, |_| whole_seven());
+            assert_eq!(asked, [(7, 0)]);
+            assert_eq!(materials.texture_level(7), Some(0));
+            assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+            let whole = materials.texture(7).unwrap().0;
+            assert_ne!(whole, coarse);
+            let Some(Slot::Ready(object)) = world.models.get(&5) else {
+                panic!("the object is not up");
+            };
+            for &id in object.material_ids().iter().chain(prop.material_ids()) {
+                assert_eq!(backend.material(id).texture, Some(whole));
+            }
+        }
+    }
+
+    // The other way round: the prop was close and had read the texture at
+    // level 0, then goes off. The island's object still wants it whole.
+    #[test]
+    fn a_shared_texture_stays_whole_as_the_other_model_goes_off() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut prop = a_prop_holds_seven(&mut backend, &mut materials, 0);
+        stand_unsent(
+            &mut world,
+            &send,
+            &mut backend,
+            &mut materials,
+            model_with(5, 7),
+        );
+        prop.hold_texture_level(&mut materials, 3);
+        let asked = materials.relevel_with(&mut backend, |_| texture_of(16));
+        assert_eq!(asked, []);
+        assert_eq!(materials.texture_level(7), Some(0));
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+    }
+
+    // Held by props alone it still follows them, down as well as up.
+    #[test]
+    fn a_texture_of_props_alone_follows_their_level() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let mut prop = a_prop_holds_seven(&mut backend, &mut materials, 0);
+        prop.hold_texture_level(&mut materials, 3);
+        let asked = materials.relevel_with(&mut backend, |_| texture_of(16));
+        assert_eq!(asked, [(7, 3)]);
+        assert_eq!(materials.texture_level(7), Some(3));
+    }
+
+    // An object that comes loose whole is a body of its own as soon as its
+    // model is in, with nothing having hit it, and `near` leaves it out: it
+    // is named where it lies, and no longer where it was placed.
+    #[test]
+    fn a_loose_objects_coarse_model_is_named_where_it_lies() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.lods = (1, 0);
+        let nodes = model.pieces.iter().map(|p| usize::from(p.at) + 1).max();
+        let mut rest = vec![Mat4::IDENTITY; nodes.unwrap()];
+        for p in &model.pieces {
+            rest[usize::from(p.at)] = p.local;
+        }
+        let piece = crate::LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let loose = Loose::on_nodes(&vec![None; rest.len()], vec![piece], false, rest);
+        let mut shape = CollisionShape::cuboid(Vec3::splat(0.5));
+        shape.loose = loose.map(Arc::new);
+        model.collision = Some(shape);
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        assert_eq!(world.as_bodies().count(), 1);
+        assert!(world.near(Vec3::ZERO, coarse_log::CLOSE).is_empty());
+
+        let named = world.coarse_near(&materials, Vec3::ZERO);
+        assert_eq!(named.len(), 1);
+        assert!(
+            named[0].line.contains("00000099 (a loose body)"),
+            "{}",
+            named[0].line
+        );
+        let away = Vec3::new(150.0, 0.0, 0.0);
+        assert!(world.coarse_near(&materials, away).is_empty());
+        let body = world.knocked[&0][0];
+        (world.physics).move_debris(body, Mat4::from_translation(away));
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+        let named = world.coarse_near(&materials, away);
+        assert_eq!(named.len(), 1);
+        assert!(named[0].line.contains("at [15"), "{}", named[0].line);
+    }
+
+    // The same scatter texture in two cells is one entry to name.
+    #[test]
+    fn a_scatter_texture_is_named_once_whatever_the_cell() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        materials
+            .add_texture(&mut backend, 7, Some(&texture_of(16)))
+            .unwrap();
+        for cell in [5, 6] {
+            world.scatter.insert(cell, Slot::Loading);
+            let found = crate::scatter::CellScatter {
+                meshes: vec![crate::scatter::ClumpMesh {
+                    vertices: vec![0; 3 * world::SIMPLE_STRIDE],
+                    indices: vec![0, 1, 2],
+                    material: road_material(7),
+                    fade: [0.0; 2],
+                    instances: vec![Mat4::IDENTITY],
+                }],
+            };
+            send.send(Loaded::Scatter(cell, Ok(found))).unwrap();
+        }
+        world.receive(&mut backend, &mut materials).unwrap();
+        let found = world.coarse_near(&materials, Vec3::ZERO);
+        assert_eq!(found.len(), 2);
+        let mut log = coarse_log::CoarseLog::default();
+        assert!(log.lines(found.clone()).is_empty());
+        assert_eq!(log.lines(found).len(), 1);
+    }
+
+    // With no other holder the same object's texture is whole.
+    #[test]
+    fn a_texture_read_whole_is_not_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        stand_one(
+            &mut world,
+            &send,
+            &mut backend,
+            &mut materials,
+            model_with(5, 7),
+        );
+        assert_eq!(materials.texture_level(7), Some(0));
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+    }
+
+    // A destroyed object is drawn with its wrecked parts, at the level of
+    // detail its model is at: a coarser one than its finest is named; one
+    // with no wreck draws nothing and is not.
+    #[test]
+    fn a_ruins_coarse_geometry_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.lods = (1, 0);
+        model.hidden = [vec![false, true], vec![true, false]];
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        world.destroyed.insert(0);
+        let lines: Vec<String> = (world.coarse_near(&materials, Vec3::ZERO).into_iter())
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "coarse: placed object 00000099 (destroyed) at [0, 0] 0 m off, read whole, \
+                 model 00000005: geometry is LOD 1, finest 0"
+            ]
+        );
+        if let Some(Slot::Ready(m)) = world.models.get_mut(&5) {
+            *m = GpuModel::upload(&mut backend, &mut materials, &{
+                let mut m = model_with(5, 7);
+                m.lods = (1, 0);
+                m
+            })
+            .unwrap();
+        }
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
     }
 
     /// Depth is along the view, not the distance, as the 360's fade is.
