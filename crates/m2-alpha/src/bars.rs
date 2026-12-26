@@ -8,9 +8,12 @@
 //! `SteerSweep` clip, held at a point through it.
 //!
 //! - From the 360 code (0x8229BC50 with the sweep flag, traced earlier and
-//!   not read again here): that point is the car's wheel angle (+0x84)
-//!   clamped to 45 degrees either way, over 45 degrees, plus 1, halved. It
-//!   is the angle the wheel has swung to, not the stick.
+//!   not read again here): that point is the car's steering wheel's angle
+//!   (+0x84) clamped to 45 degrees either way, over 45 degrees, plus 1,
+//!   halved.
+//! - Inferred: that our front wheel's angle, as it has swung, stands for that
+//!   one. What sets +0x84 is not in the notes: it could be on another scale,
+//!   or follow the stick.
 //! - Inferred: which end of the clip is a left turn, since the notes don't
 //!   agree on the angle's sign: the same function's banded clips have
 //!   positive to the left, the bike's balance (0x8219D800) to the right. So
@@ -67,9 +70,31 @@ pub fn sweep_at(wheel: f32, turn: Option<f32>) -> f32 {
     crate::hijack::sweep_weight(if turn.is_some_and(|t| t < 0.0) { -s } else { s })
 }
 
+/// How far through its `SteerSweep` clip she is held on a `spec`: by the
+/// front wheel of what she rides (inferred, see the module's notes), on a
+/// boat by `steer`, what she asks (-1 to 1, left positive).
+pub fn hands_at(
+    spec: &VehicleSpec,
+    ridden: Option<(&Physics, VehicleId)>,
+    steer: f32,
+    turn: Option<f32>,
+) -> f32 {
+    match ridden.filter(|_| !spec.is_boat()) {
+        Some((physics, id)) => sweep_at(front_wheel(physics, id), turn),
+        None => crate::hijack::sweep_weight(steer),
+    }
+}
+
 /// What of a bike she got on steers, and the clip her hands go by: one line.
-/// `sweep` is the seat's `SteerSweep` clip, `turn` its [`hands_turn`].
-pub fn line(spec: &VehicleSpec, sweep: Option<u32>, turn: Option<f32>) -> String {
+/// `sweep` is the seat's `SteerSweep` clip, `turn` its [`hands_turn`];
+/// `banded` are the clips a seat without one takes, by
+/// [`STEER_ACTIONS`](crate::hijack::STEER_ACTIONS).
+pub fn line(
+    spec: &VehicleSpec,
+    sweep: Option<u32>,
+    turn: Option<f32>,
+    banded: [Option<u32>; 4],
+) -> String {
     let steered = spec.steered_nodes();
     let name = |i: usize| spec.node_names.get(i).copied().unwrap_or(0);
     let nodes: Vec<String> = steered
@@ -110,6 +135,12 @@ pub fn line(spec: &VehicleSpec, sweep: Option<u32>, turn: Option<f32>) -> String
         ),
     };
     let clip = match (sweep, turn) {
+        (None, _) if banded.iter().any(Option::is_some) => {
+            let clips: Vec<String> = (crate::hijack::STEER_ACTIONS.iter().zip(banded))
+                .filter_map(|(action, clip)| Some(format!("{action} {:08x}", clip?)))
+                .collect();
+            format!("none, but {}", clips.join(", "))
+        }
         (None, _) => "none".to_owned(),
         (Some(c), Some(t)) => format!(
             "{c:08x}, its hands turning {:.0} deg {} from start to end",
@@ -245,8 +276,7 @@ mod tests {
             }
             let wheel = front_wheel(&p, id);
             assert!(wheel * steer > 0.0, "{steer} asked, {wheel}");
-            let wheels = spec.drawn_wheels(&p.vehicle_wheels(id));
-            let nodes = spec.posed_nodes(&wheels, 0.0, 0.0, 0.0);
+            let nodes = spec.posed_nodes(&p.vehicle_wheels(id), 0.0, 0.0, 0.0);
             for fork in [1, 2] {
                 assert!((turned(nodes[fork]) - wheel).abs() < 1e-4);
             }
@@ -261,7 +291,7 @@ mod tests {
                     let (skeleton, clip) = rider(from, to, facing);
                     let turn = hands_turn(&skeleton, &clip);
                     assert_eq!(turn.map(|t| t > 0.0), Some(to > from));
-                    let at = sweep_at(wheel, turn) * clip.info.duration;
+                    let at = hands_at(&spec, Some((&p, id)), steer, turn) * clip.info.duration;
                     let (rest, now) = (clip.sample(&skeleton, 0.5), clip.sample(&skeleton, at));
                     let hands = turn_between(&skeleton, &rest, &now);
                     let want = wheel.clamp(-FRAC_PI_4, FRAC_PI_4);
@@ -292,13 +322,17 @@ mod tests {
                 };
                 p.drive(id, c);
             }
-            front_wheel(&p, id)
+            let hands = hands_at(&spec, Some((&p, id)), steer, Some(1.0));
+            (front_wheel(&p, id), hands)
         };
-        assert!(sweep_at(drive(1.0, 30), Some(1.0)) > 0.9);
-        let wheel = drive(-1.0, 1);
+        assert!(drive(1.0, 30).1 > 0.9);
+        let (wheel, hands) = drive(-1.0, 1);
         assert!(wheel > 0.0, "still to the left: {wheel}");
-        assert!(sweep_at(wheel, Some(1.0)) > 0.5);
-        assert!(crate::hijack::sweep_weight(-1.0) < 0.5, "by the stick");
+        assert!(hands > 0.5, "and so are they: {hands}");
+        // A boat's go by the steer, as before.
+        let mut boat = bike();
+        boat.kind = m2_engine::vehicle::BOAT.into();
+        assert_eq!(hands_at(&boat, Some((&p, id)), -1.0, Some(1.0)), 0.0);
     }
 
     #[test]
@@ -312,7 +346,7 @@ mod tests {
 
     #[test]
     fn one_line_names_a_bikes_steering_nodes_and_clip() {
-        let l = line(&bike(), Some(0xfaa7_ad70), Some(-1.0));
+        let l = line(&bike(), Some(0xfaa7_ad70), Some(-1.0), [None; 4]);
         assert!(!l.contains('\n'));
         for part in [
             "Made-up Bike",
@@ -324,6 +358,12 @@ mod tests {
         ] {
             assert!(l.contains(part), "{part:?} not in {l}");
         }
-        assert!(line(&bike(), None, None).contains("SteerSweep clip none"));
+        let l = line(&bike(), None, None, [None; 4]);
+        assert!(l.ends_with("SteerSweep clip none"), "{l}");
+        let l = line(&bike(), None, None, [Some(1), None, Some(3), None]);
+        assert!(
+            l.ends_with("none, but SteerLeft45 00000001, SteerRight45 00000003"),
+            "{l}"
+        );
     }
 }

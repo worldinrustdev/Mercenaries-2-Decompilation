@@ -13,8 +13,10 @@ game's data was at hand, so nothing was read in them again.
    - **Hands** (recovered code, traced earlier: 0x8229BC50, 0x822A6538, in
      `crates/m2-alpha/src/hijack.rs`): a seat whose animation set is of class
      A14A4912 holds its `SteerSweep` clip at (angle + 45°) / 90°, the angle
-     the car's at +0x84, held to 45° either way. Other seats take one of four
-     banded clips (`SteerLeft45` and so on) by the steer.
+     the car's steering wheel's (+0x84), held to 45° either way. Other seats
+     take one of four banded clips (`SteerLeft45` and so on) by the steer.
+   - **What sets that +0x84 angle: Unknown.** No note says whether it is a
+     front wheel's, on what scale it is, or whether it follows the stick.
    - **Which end of that clip is left: Unknown.** The notes disagree on the
      sign: the same function's bands have positive to the left; the bike's
      balance (0x8219D800) was read as positive to the right.
@@ -44,9 +46,9 @@ game's data was at hand, so nothing was read in them again.
 5. **Evidence available:** that log (sessions' lines only, not in the
    repository), the notes above. No footage or recording of a bike steering.
 6. **Correction**, drawn only:
-   - Hands go by the front wheel's angle over 45°, as the 360's
-     (`crates/m2-alpha/src/bars.rs`). That the +0x84 angle is our front
-     wheel's is **inferred**.
+   - Hands are held by the 360's formula, with our front wheel's angle for
+     its +0x84 one (`hands_at`, `crates/m2-alpha/src/bars.rs`). That the one
+     stands for the other is **inferred**; the scale could differ.
    - Which end is left is measured from the clip: the end at which the line
      through her hands is turned left. **Inferred**: that the original's
      hands go with its handlebars. **Invented**: a clip turning them less than
@@ -54,7 +56,7 @@ game's data was at hand, so nothing was read in them again.
    - A bike whose `_CarWheel` nodes are not at its drawn wheels has its springs
      in the records' order. Its front wheel and fork could so be drawn with
      the back wheel's angle, 0. Each now takes its own axle's
-     (`VehicleSpec::drawn_wheels`). Whether any bike is so is not known; the
+     (in `VehicleSpec::posed_nodes`). Whether any bike is so is not known; the
      log line says.
 7. **Other vehicles:**
    - **Every bike of that class changes as the Devastator does** (in that log
@@ -74,7 +76,7 @@ game's data was at hand, so nothing was read in them again.
    and watch the bars, the front wheel and her hands together. Keep the line
    starting `bike steering parts:`. It names the nodes that turn with the
    front wheel, those above it that stay still, the springs' places, and the
-   clip with the way its hands turn.
+   clip with the way its hands turn (or the banded clips).
    - If the bars stay still while the wheel turns, a node in the `still
      above it` list may be the fork.
    - If they turn but slide sideways off the steering column, the axis is

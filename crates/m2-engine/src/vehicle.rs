@@ -1849,7 +1849,7 @@ impl VehicleSpec {
     /// its template's own nodes has them in its records' order, so its front
     /// wheel and fork could be given the back wheel's: each takes the
     /// nearest on its own axle. Any other vehicle's are as they come.
-    pub fn drawn_wheels(&self, wheels: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    fn drawn_wheels(&self, wheels: &[(f32, f32)]) -> Vec<(f32, f32)> {
         let Some(springs) = self.spring_wheels.as_deref().filter(|_| self.is_bike()) else {
             return wheels.to_vec();
         };
@@ -2139,7 +2139,8 @@ impl VehicleSpec {
     }
 
     /// Node matrices (model space) with each wheel steered by `steer` and
-    /// spun by `spin` radians about its centre (a tracked vehicle's road
+    /// spun by `spin` radians about its centre (`wheels`, as
+    /// `Physics::vehicle_wheels` gives them; a tracked vehicle's road
     /// wheels rolled `rolled` metres instead), the turret turned `turret`
     /// radians (anticlockwise from above) about its mount, and its gun
     /// raised `gun` radians.
@@ -2180,8 +2181,8 @@ impl VehicleSpec {
         } else {
             self.wheels
                 .iter()
-                .zip(wheels)
-                .map(|(w, &(steer, spin))| {
+                .zip(self.drawn_wheels(wheels))
+                .map(|(w, (steer, spin))| {
                     let steer = if w.steers { steer } else { 0.0 };
                     (about(w.centre, steer, spin), about(w.centre, steer, 0.0))
                 })
@@ -3006,7 +3007,9 @@ mod tests {
 
     /// A bike whose template's records put its springs off its drawn wheels,
     /// the back one first: its front wheel still gets the front's steering.
-    /// In the drawn wheels' own order, or on a car, nothing changes.
+    /// Posed, the fork and handlebars turn with it, both ways, and the back
+    /// wheel does not. In the drawn wheels' own order, or on a car, nothing
+    /// changes.
     #[test]
     fn a_bikes_front_wheel_is_drawn_with_the_front_springs_steering() {
         let mut s = spec();
@@ -3024,6 +3027,36 @@ mod tests {
         s.spring_wheels = Some(vec![wheel(0.6, true), wheel(-0.65, false)].into());
         assert_eq!(s.drawn_wheels(&[front, back]), [front, back]);
         assert_eq!(s.steered_nodes(), [1]);
+        // Node 1 the front tyre, 2 the fork, 3 the bars, 4 the back tyre.
+        s.rest = [
+            [0.0; 3],
+            [0.0, 0.3, 0.7],
+            [0.0, 0.6, 0.6],
+            [0.0, 1.0, 0.4],
+            [0.0, 0.3, -0.75],
+        ]
+        .map(|at| Mat4::from_translation(Vec3::from(at)))
+        .to_vec();
+        s.node_wheel = vec![None, Some(0), Some(0), Some(0), Some(1)];
+        s.node_rolls = vec![true, true, false, false, true];
+        s.turret = vec![false; 5];
+        s.gun = vec![false; 5];
+        s.spring_wheels = Some(vec![wheel(-0.65, false), wheel(0.6, true)].into());
+        for steer in [0.4f32, -0.4] {
+            let posed = s.posed_nodes(&[(0.0, 2.0), (steer, 1.0)], 0.0, 0.0, 0.0);
+            // By each node's axle, which rolling leaves alone.
+            let turned = |i: usize| {
+                let x = posed[i].transform_vector3(Vec3::X);
+                (-x.z).atan2(x.x)
+            };
+            for (node, want) in [(1, steer), (2, steer), (3, steer), (4, 0.0)] {
+                assert!(
+                    (turned(node) - want).abs() < 1e-5,
+                    "{node}: {}",
+                    turned(node)
+                );
+            }
+        }
         let mut car = spec();
         car.spring_wheels = Some(vec![wheel(-0.65, false), wheel(0.6, true)].into());
         assert_eq!(car.drawn_wheels(&[back, front]), [back, front]);

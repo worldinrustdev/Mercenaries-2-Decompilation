@@ -667,8 +667,9 @@ pub fn sweeps(kind: &str, set: (u32, u32)) -> bool {
 /// degrees either way (0x82DE2F3C x 0x82B7C5EC), over 45 degrees, plus
 /// 1, halved, set on the person's node (0x82287350). The angle is the
 /// boat's (its physics' slot 0x13C) or the car's steering wheel's
-/// (+0x84). A car's (a motorbike's) is so here ([`crate::bars::sweep_at`]);
-/// a boat's is the steer's share of 45 degrees (inferred).
+/// (+0x84). Both are inferred here: for a car's (a motorbike's) our front
+/// wheel's angle is taken ([`crate::bars::hands_at`]), for a boat's the
+/// steer's share of 45 degrees.
 pub fn sweep_weight(s: f32) -> f32 {
     (s.clamp(-1.0, 1.0) + 1.0) * 0.5
 }
@@ -1909,23 +1910,19 @@ impl Hijacks {
         let steering = ride.is_none() && !game.scene.vehicles[i].spec.is_helicopter();
         let band = steer_band(game.steer).filter(|_| steering);
         let steer_clip = |seat: &Seat| band.and_then(|b| seat.steer[b]);
-        // How far through a sweeping seat's clip her hands are: a bike's by
-        // its front wheel, as the 360's, a boat's by the steer.
+        // How far through a sweeping seat's clip her hands are.
         let sweep = her_seat.and_then(|s| s.sweep).filter(|_| steering);
         let turn = sweep.and_then(|c| sweep_turn(&mut self.sweep_turns, game, c));
         let (spec, id) = (&game.scene.vehicles[i].spec, game.scene.vehicles[i].id);
-        let wheel = (game.scene.world.as_ref())
+        let ridden = (game.scene.world.as_ref())
             .zip(id)
-            .filter(|_| !spec.is_boat())
-            .map(|(w, id)| crate::bars::front_wheel(&w.physics, id));
-        let sweep_to = wheel.map_or_else(
-            || sweep_weight(game.steer),
-            |a| crate::bars::sweep_at(a, turn),
-        );
+            .map(|(w, id)| (&w.physics, id));
+        let sweep_to = crate::bars::hands_at(spec, ridden, game.steer, turn);
+        let banded = her_seat.map_or([None; 4], |s| s.steer);
         if !steering {
             self.told_bike = None;
         } else if spec.is_bike() && self.told_bike.replace(i) != Some(i) {
-            eprintln!("{}", crate::bars::line(spec, sweep, turn));
+            eprintln!("{}", crate::bars::line(spec, sweep, turn, banded));
         }
         // Killed seated: how long since, for her death clips.
         let down = game.scene.player.as_ref().is_some_and(|p| p.down);
