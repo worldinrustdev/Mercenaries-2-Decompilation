@@ -826,7 +826,9 @@ struct RecordedDraw {
     /// it is drawn with.
     first_slot: u32,
     caster: Option<Caster>,
-    /// Its material is a beam ([`MaterialDesc::beam`]).
+    /// Its light goes into the glow layer: its material is a beam
+    /// ([`MaterialDesc::beam`]) or it blends on display values
+    /// ([`SurfaceOverride::display_blend`](crate::SurfaceOverride::display_blend)).
     beam: bool,
 }
 
@@ -3895,10 +3897,13 @@ impl RenderBackend for WgpuBackend {
         self.ensure_pipeline(&key)?;
         let caster = self.caster(call, &key, instance_first, instances)?;
         let material_slot = self.material_slot(call.material);
-        let beam = self
-            .materials
-            .get(&call.material)
-            .is_some_and(|m| m.desc.beam);
+        // Blended on display values: its light goes into the glow layer.
+        let on_display = call.surface.display_blend && key.blend == BlendKind::Translucent;
+        let beam = on_display
+            || self
+                .materials
+                .get(&call.material)
+                .is_some_and(|m| m.desc.beam);
         let frame = self.frame.as_mut().expect("checked above");
         let uniforms = &mut frame.uniforms;
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.world.to_cols_array()));
@@ -3911,7 +3916,9 @@ impl RenderBackend for WgpuBackend {
         uniforms.extend_from_slice(bytemuck::cast_slice(&[
             call.uv_offset[0],
             call.uv_offset[1],
-            f32::from(u8::from(call.beams_lit) | u8::from(call.moved) << 1),
+            f32::from(
+                u8::from(call.beams_lit) | u8::from(call.moved) << 1 | u8::from(on_display) << 2,
+            ),
             call.surface.opacity.unwrap_or(-1.0),
         ]));
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.tint));
